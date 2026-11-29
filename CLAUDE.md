@@ -146,6 +146,16 @@ for exactly this reason (their #157). The job is **detective, not preventive**:
 means delete the release *and* the tag, fix `manifest.json`, and re-cut. Watch
 the tag's run, not just `main`'s.
 
+## CI has no schedule (dropped 2026-11-29)
+`validate.yml` and `hassfest.yml` run on push, pull_request (`validate.yml` also on manual
+dispatch) only. The daily `schedule` trigger was removed: GitHub disables scheduled workflows
+after 60 days without commits and mails a warning each time. The cost is that nothing
+re-checks the repo against newer HACS/hassfest rules while it sits idle. So **on every push,
+act on the result**: watch the runs (`gh run watch` / `gh run list`), and if HACS or hassfest
+fails for a reason the diff did not cause, an upstream rule changed — fix it then. After a
+long idle spell, trigger Validate manually (`gh workflow run validate.yml`) before
+cutting a release; `hassfest.yml` has no `workflow_dispatch`, so push to run it.
+
 ## Design decisions
 
 - **Domain name is `mobiel50plus`, not `50plusmobiel`** — HA integration
