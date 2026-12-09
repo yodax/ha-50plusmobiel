@@ -65,16 +65,14 @@ against `api.py`'s live implementation:
      SPA's JS (`"phone"`, `"recaptcha"`, `"redirect"`) mean an auth factor
      `api.py` doesn't implement is required — not expected for a normal
      personal account.
-  3. Only once step 2 returns `"step": "login"` does the SPA call
-     `POST /oauth/token`, body `{"grant_type": "password", "client_id":
-     "e80df68638c3ba8264d0d762da442ee0", "scope": "CUSTOMER", "username",
-     "password"}` (`client_id` is a public value read out of the SPA's JS
-     bundle, not a secret). Per the JS, success returns `{"access_token",
-     "refresh_token"}`; live-confirmed failure (401, wrong credentials)
-     returns an *empty body*, unlike the old endpoint — so the status code
-     now *does* distinguish success/failure, but there's no JSON error
-     detail to surface on failure.
-  All three calls are stateless — confirmed no cookies are set or required
+  3. **Re-reworked 2026-12-10:** the step-2 `"step": "login"` response now
+     itself carries `{"access_token", "refresh_token"}` and `api.py` uses it
+     directly. The old third call, `POST /oauth/token` with
+     `grant_type: password`, now answers 400 `unauthorized_client` (verified
+     live; the SPA bundle only uses `/oauth/token` for `refresh_token`
+     grants). This is what broke logins that worked fine in the browser.
+     Confirmed live 2026-12-10 against a real account (login + status).
+  All calls are stateless — confirmed no cookies are set or required
   between them (checked via Playwright's cookie jar), so `api.py` can fire
   them back-to-back exactly as the SPA does, with no session/CSRF plumbing
   needed.

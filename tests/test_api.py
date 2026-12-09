@@ -24,7 +24,6 @@ from homeassistant.util import dt as dt_util
 from custom_components.mobiel50plus.api import (
     ACCOUNT_NAME_QUERY,
     GRAPHQL_URL,
-    TOKEN_URL,
     VERIFY_LOGIN_URL,
     Mobiel50PlusApiClient,
     Mobiel50PlusApiError,
@@ -114,6 +113,8 @@ def verify_login_responses(
 ) -> list[FakeResponse]:
     """The two-step verifyLogin handshake api.py always drives."""
     second_payload: dict = {"step": second_step}
+    if second_step == "login":
+        second_payload.update(access_token="tok-123", refresh_token="refresh-1")
     if message:
         second_payload["message"] = message
     return [
@@ -122,16 +123,8 @@ def verify_login_responses(
     ]
 
 
-def oauth_response(*, status: int = 200, access_token: str = "tok-123") -> FakeResponse:
-    if status == 401:
-        return FakeResponse(status=401)
-    return FakeResponse(
-        json_data={"access_token": access_token, "refresh_token": "refresh-1"}
-    )
-
-
 def full_login_responses() -> list[FakeResponse]:
-    return [*verify_login_responses(), oauth_response()]
+    return verify_login_responses()
 
 
 def make_client(responses: list[FakeResponse]) -> tuple[Mobiel50PlusApiClient, FakeSession]:
@@ -149,8 +142,7 @@ class TestAsyncLogin:
         assert [call[0] for call in session.calls] == [
             VERIFY_LOGIN_URL,
             VERIFY_LOGIN_URL,
-            TOKEN_URL,
-        ]
+                ]
 
     async def test_rejected_credentials_raise_auth_error(self) -> None:
         client, _session = make_client(
@@ -172,25 +164,15 @@ class TestAsyncLogin:
         with pytest.raises(Mobiel50PlusApiError, match="phone"):
             await client.async_login()
 
-    async def test_oauth_401_raises_auth_error(self) -> None:
-        client, _session = make_client(
-            [*verify_login_responses(), oauth_response(status=401)]
-        )
-
-        with pytest.raises(Mobiel50PlusAuthError):
-            await client.async_login()
-
-    async def test_oauth_missing_access_token_raises_auth_error(self) -> None:
+    async def test_login_without_access_token_raises_api_error(self) -> None:
         client, _session = make_client(
             [
-                *verify_login_responses(),
-                FakeResponse(
-                    json_data={"error": "invalid_grant", "error_description": "bad creds"}
-                ),
+                FakeResponse(json_data={"step": "password"}),
+                FakeResponse(json_data={"step": "login"}),
             ]
         )
 
-        with pytest.raises(Mobiel50PlusAuthError, match="bad creds"):
+        with pytest.raises(Mobiel50PlusApiError, match="no access token"):
             await client.async_login()
 
 
@@ -282,8 +264,8 @@ class TestAsyncGetStatus:
         result = await client.async_get_status()
 
         assert result["remaining_mb"] == 9433
-        # verifyLogin x2 + oauth, graphql(401), verifyLogin x2 + oauth, graphql
-        assert len(session.calls) == 8
+        # verifyLogin x2, graphql(401), verifyLogin x2, graphql
+        assert len(session.calls) == 6
 
     async def test_still_401_after_reauth_raises_api_error_not_auth_error(self) -> None:
         """Login just succeeded, so this can't be a credentials problem."""
@@ -527,8 +509,7 @@ class TestAsyncGetAccountFirstName:
         assert [call[0] for call in session.calls] == [
             VERIFY_LOGIN_URL,
             VERIFY_LOGIN_URL,
-            TOKEN_URL,
-            GRAPHQL_URL,
+                    GRAPHQL_URL,
         ]
 
 
