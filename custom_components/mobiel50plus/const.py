@@ -22,3 +22,14 @@ MAX_POLL_JITTER = timedelta(minutes=15)
 # name and from there into every entity_id and friendly_name, which would put
 # the account's email address into any dashboard YAML a user shares.
 DEFAULT_ACCOUNT_NAME = "50+ Mobiel account"
+
+# The password-login budget, shared by every entry and the config/reauth flow.
+# Not portal facts: 50+ Mobiel publishes no limit and it is unknown what trips
+# their reCAPTCHA. These are chosen to leave a household's normal use alone
+# (three accounts need three logins, once) while a fault can never turn into a
+# stream of logins.
+LOGIN_MIN_GAP = timedelta(minutes=2)
+LOGIN_WINDOWS = ((timedelta(hours=1), 4), (timedelta(days=1), 10))
+# Pause after a reCAPTCHA demand; doubles per consecutive demand up to the cap.
+CAPTCHA_COOLDOWN = timedelta(hours=6)
+CAPTCHA_COOLDOWN_MAX = timedelta(hours=48)

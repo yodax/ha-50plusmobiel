@@ -12,8 +12,13 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import Mobiel50PlusApiClient, Mobiel50PlusApiError, Mobiel50PlusAuthError
+from .api import Mobiel50PlusApiClient
 from .const import DEFAULT_SCAN_INTERVAL, DOMAIN, MAX_POLL_JITTER
+from .errors import (
+    Mobiel50PlusApiError,
+    Mobiel50PlusAuthError,
+    Mobiel50PlusLoginBlockedError,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -119,6 +124,14 @@ class Mobiel50PlusCoordinator(DataUpdateCoordinator[dict]):
             return await self.client.async_get_status()
         except Mobiel50PlusAuthError as err:
             raise ConfigEntryAuthFailed(f"Authentication failed: {err}") from err
+        except Mobiel50PlusLoginBlockedError as err:
+            # On first refresh this becomes ConfigEntryNotReady: HA retries by
+            # itself, and the auth manager sends nothing until it is allowed.
+            raise UpdateFailed(
+                translation_domain=DOMAIN,
+                translation_key=err.translation_key,
+                translation_placeholders={"until": err.until_text},
+            ) from err
         except Mobiel50PlusApiError as err:
             raise UpdateFailed(str(err)) from err
         except (aiohttp.ClientError, asyncio.TimeoutError) as err:

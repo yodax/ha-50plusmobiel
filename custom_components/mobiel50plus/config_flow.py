@@ -9,13 +9,15 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import Mobiel50PlusApiClient, Mobiel50PlusAuthError
+from .api import Mobiel50PlusApiClient
+from .auth import async_get_auth
 from .const import (
     CONF_PASSWORD,
     CONF_USERNAME,
     DEFAULT_ACCOUNT_NAME,
     DOMAIN,
 )
+from .errors import Mobiel50PlusAuthError, Mobiel50PlusLoginBlockedError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -85,21 +87,26 @@ class Mobiel50PlusConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def _async_validate_login(
         self, username: str, password: str
-    ) -> tuple[dict[str, str], str | None]:
+    ) -> tuple[dict[str, str], str | None, dict[str, str]]:
         """Try logging in.
 
-        Returns a config-flow `errors` dict (empty on success) and, on success,
-        the account holder's first name if the API offers one.
+        Returns a config-flow `errors` dict (empty on success), on success the
+        account holder's first name if the API offers one, and placeholders for
+        the error text.
         """
         session = async_get_clientsession(self.hass)
-        client = Mobiel50PlusApiClient(session, username, password)
+        client = Mobiel50PlusApiClient(
+            session, username, password, async_get_auth(self.hass)
+        )
         try:
             await client.async_login()
         except Mobiel50PlusAuthError:
-            return {"base": "invalid_auth"}, None
+            return {"base": "invalid_auth"}, None, {}
+        except Mobiel50PlusLoginBlockedError as err:
+            return {"base": err.translation_key}, None, {"until": err.until_text}
         except Exception:  # noqa: BLE001
             _LOGGER.exception("Unexpected error validating 50+ Mobiel login")
-            return {"base": "unknown"}, None
+            return {"base": "unknown"}, None, {}
 
         try:
             first_name = await client.async_get_account_first_name()
@@ -109,10 +116,11 @@ class Mobiel50PlusConfigFlow(ConfigFlow, domain=DOMAIN):
             _LOGGER.debug("Could not read a first name for the entry title", exc_info=True)
             first_name = None
 
-        return {}, first_name
+        return {}, first_name, {}
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
         errors: dict[str, str] = {}
+        placeholders: dict[str, str] = {}
 
         if user_input is not None:
             # unique_id stays the lowercased username: it is invisible in the UI,
@@ -121,7 +129,7 @@ class Mobiel50PlusConfigFlow(ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(user_input[CONF_USERNAME].lower())
             self._abort_if_unique_id_configured()
 
-            errors, first_name = await self._async_validate_login(
+            errors, first_name, placeholders = await self._async_validate_login(
                 user_input[CONF_USERNAME], user_input[CONF_PASSWORD]
             )
             if not errors:
@@ -135,7 +143,10 @@ class Mobiel50PlusConfigFlow(ConfigFlow, domain=DOMAIN):
                 )
 
         return self.async_show_form(
-            step_id="user", data_schema=STEP_USER_DATA_SCHEMA, errors=errors
+            step_id="user",
+            data_schema=STEP_USER_DATA_SCHEMA,
+            errors=errors,
+            description_placeholders=placeholders,
         )
 
     async def async_step_reauth(
@@ -148,10 +159,11 @@ class Mobiel50PlusConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
+        placeholders: dict[str, str] = {}
         reauth_entry = self._get_reauth_entry()
 
         if user_input is not None:
-            errors, _first_name = await self._async_validate_login(
+            errors, _first_name, placeholders = await self._async_validate_login(
                 reauth_entry.data[CONF_USERNAME], user_input[CONF_PASSWORD]
             )
             if not errors:
@@ -172,5 +184,8 @@ class Mobiel50PlusConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="reauth_confirm",
             data_schema=STEP_REAUTH_DATA_SCHEMA,
             errors=errors,
-            description_placeholders={"username": reauth_entry.data[CONF_USERNAME]},
+            description_placeholders={
+                "username": reauth_entry.data[CONF_USERNAME],
+                **placeholders,
+            },
         )

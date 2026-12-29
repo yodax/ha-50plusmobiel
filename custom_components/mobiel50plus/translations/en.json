@@ -19,7 +19,9 @@
     },
     "error": {
       "invalid_auth": "Invalid username or password.",
-      "unknown": "Unexpected error."
+      "unknown": "Unexpected error.",
+      "captcha_required": "50+ Mobiel asks for a reCAPTCHA, so no logins are sent until {until}. Your password is not necessarily wrong.",
+      "rate_limited": "Too many logins in a short time. To avoid a reCAPTCHA, the next login is allowed after {until}."
     },
     "abort": {
       "already_configured": "This account is already configured.",
@@ -52,6 +54,14 @@
       "contract_end_date": {
         "name": "Contract end date"
       }
+    }
+  },
+  "exceptions": {
+    "captcha_required": {
+      "message": "50+ Mobiel asks for a reCAPTCHA, so no logins are sent until {until}. Your password is not necessarily wrong."
+    },
+    "rate_limited": {
+      "message": "Too many logins in a short time. To avoid a reCAPTCHA, the next login is allowed after {until}."
     }
   }
 }

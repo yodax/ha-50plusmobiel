@@ -76,6 +76,16 @@ against `api.py`'s live implementation:
   between them (checked via Playwright's cookie jar), so `api.py` can fire
   them back-to-back exactly as the SPA does, with no session/CSRF plumbing
   needed.
+- **Refresh** (read from the SPA bundle 2026-12-29, **not live-verified**):
+  `POST /oauth/token`, JSON `{grant_type: "refresh_token", refresh_token,
+  client_id}`; the SPA stores the returned `access_token` *and* `refresh_token`,
+  and refreshes only on a GraphQL 401, one at a time. **Token lifetimes are
+  unknown** — the SPA never reads `expires_in`. Debug logging prints the access
+  token lifetime (`expires_in` or the JWT `exp`) at each login/refresh.
+- **reCAPTCHA** (seen 2026-12-29): `verifyLogin` answers with a Dutch `message`
+  ("Vink de reCAPTCHA aan ..."); the SPA shows the widget on `step:
+  "recaptcha"`. What triggers it (account, IP, both) is unknown. Never try to
+  solve or bypass it.
 - **Status**: `POST https://mijn.50plusmobiel.nl/api/graphql`, header
   `Authorization: Bearer <access_token>`, GraphQL query
   `getCustomerForMsisdn` (see `api.py`'s `STATUS_QUERY`). Response shape:
@@ -119,6 +129,26 @@ against `api.py`'s live implementation:
   access), but omitting that variable returns the account's own number(s)
   by default — one round-trip instead of two (`api.py` doesn't call the
   separate `msisdns` query the SPA also uses).
+
+## Login budget and tokens (`auth.py`)
+
+One `AuthManager` per Home Assistant (`hass.data["mobiel50plus_auth"]`), shared by
+all entries and the config/reauth flow, persisted in the `mobiel50plus.auth`
+Store: tokens keyed by lowercased username, login timestamps, captcha cooldown.
+Rules that must survive refactoring:
+
+- **Nothing else sends a password.** `async_get_account_first_name()` never logs in.
+- A login is recorded *before* it is sent. Blocked calls raise (with the time),
+  they never sleep, and do not count or escalate.
+- Refresh and GraphQL are not limited; a transient refresh failure (timeout,
+  5xx, 429, odd body) keeps the tokens and never falls back to the password.
+  Only 400/401/`invalid_grant` does.
+- The cooldown is global because the reCAPTCHA's scope is unknown.
+- Limits (`const.py`): 2 min gap, 4/hour, 10/day; cooldown 6h doubling to 48h.
+  Judgement calls, not portal facts.
+- `tests/test_auth.py` counts POSTs against a fake portal through real setup;
+  don't replace that with patching `async_login`. HA's setup retry backs off to
+  10 minutes, so tests advance in steps that large.
 
 ## Cutting a release
 
@@ -297,11 +327,11 @@ cutting a release; `hassfest.yml` has no `workflow_dispatch`, so push to run it.
 - **Bad credentials trigger HA's reauth flow instead of stranding the
   entry.** `coordinator.py` raises `ConfigEntryAuthFailed` (not
   `UpdateFailed`) specifically on `Mobiel50PlusAuthError` — a rejected
-  password, from either `verifyLogin`'s `message` field or `/oauth/token`'s
-  401 — so HA surfaces a reauth notification rather than leaving all
+  password, from `verifyLogin`'s `message` field (a reCAPTCHA demand is *not*
+  one) — so HA surfaces a reauth notification rather than leaving all
   sensors silently unavailable forever. `config_flow.py` implements
   `async_step_reauth`/`async_step_reauth_confirm` to collect the new
-  password and update the existing config entry in place. The "account
+  password (within the login budget, see "Login budget and tokens") and update the existing config entry in place. The "account
   needs an auth factor this client doesn't support" case from
   `async_login()` and the post-reauth GraphQL-still-401 case in
   `async_get_status()` deliberately raise `Mobiel50PlusApiError` instead

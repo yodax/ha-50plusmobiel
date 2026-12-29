@@ -83,6 +83,26 @@ separate setting needed. Other languages fall back to English.
   Actions → `homeassistant.update_entity`**, or via the reload button on the
   integration's entry in Settings → Devices & Services.
 
+## Logging in, reCAPTCHA and limits
+
+50+ Mobiel answers too many password logins with a reCAPTCHA. This integration
+does not solve or bypass it; it avoids causing one, and backs off when asked.
+
+- **Tokens are kept** (in Home Assistant's `.storage`), so a restart or reload
+  normally sends no password. An expired token is renewed with the refresh token.
+- **Password logins are shared and limited** across all accounts and the setup
+  screens: at least 2 minutes apart, at most 4 per hour and 10 per day. With
+  several accounts, the first start takes a few minutes: accounts that have to
+  wait show as "retrying setup" and recover by themselves.
+- **After a reCAPTCHA demand** no password login is sent for 6 hours, then 12,
+  24 and at most 48 hours if it keeps coming. Accounts that still hold a valid
+  token keep updating. This is not reported as a wrong password. Setup retries
+  by itself; a running account catches up at its next poll.
+
+These numbers are cautious choices, not limits published by 50+ Mobiel. Restarting
+or re-adding an account does not reset them. To reset them anyway, stop Home
+Assistant and delete `.storage/mobiel50plus.auth` (every account then logs in again).
+
 ## Dashboard cards
 
 These are real cards rendered against live account data (three household

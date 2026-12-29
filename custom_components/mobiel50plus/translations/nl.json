@@ -19,7 +19,9 @@
     },
     "error": {
       "invalid_auth": "Ongeldige gebruikersnaam of wachtwoord.",
-      "unknown": "Onverwachte fout."
+      "unknown": "Onverwachte fout.",
+      "captcha_required": "50+ Mobiel vraagt om een reCAPTCHA, dus tot {until} wordt er niet ingelogd. Je wachtwoord is niet per se fout.",
+      "rate_limited": "Te veel keer ingelogd in korte tijd. Om een reCAPTCHA te voorkomen mag er pas na {until} weer worden ingelogd."
     },
     "abort": {
       "already_configured": "Dit account is al geconfigureerd.",
@@ -52,6 +54,14 @@
       "contract_end_date": {
         "name": "Einddatum contract"
       }
+    }
+  },
+  "exceptions": {
+    "captcha_required": {
+      "message": "50+ Mobiel vraagt om een reCAPTCHA, dus tot {until} wordt er niet ingelogd. Je wachtwoord is niet per se fout."
+    },
+    "rate_limited": {
+      "message": "Te veel keer ingelogd in korte tijd. Om een reCAPTCHA te voorkomen mag er pas na {until} weer worden ingelogd."
     }
   }
 }

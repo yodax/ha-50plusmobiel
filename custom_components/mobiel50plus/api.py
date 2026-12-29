@@ -21,6 +21,10 @@ Endpoints (captured via devtools against a real account, see CLAUDE.md):
   ``access_token`` and ``refresh_token``. (The earlier ``POST /oauth/token``
   password grant was retired: it answers 400 ``unauthorized_client``; the
   SPA now only uses that endpoint for ``refresh_token`` grants.)
+  ``"step": "recaptcha"`` means the portal wants a reCAPTCHA; it is raised as
+  its own error and never answered.
+- ``POST /oauth/token`` — ``grant_type: refresh_token`` only, shaped as the
+  SPA's bundle sends it. Returns a new access token and refresh token.
 - ``POST /api/graphql`` — GraphQL endpoint, ``Authorization: Bearer
   <access_token>``. The ``getCustomerForMsisdn`` query with no
   ``selectedMsisdn`` variable returns the account's own number(s) by
@@ -42,16 +46,30 @@ that string, so nothing wider ever reaches the caller.
 """
 from __future__ import annotations
 
+import base64
+import json
+import logging
 from datetime import date, timedelta
 
 import aiohttp
 from homeassistant.util import dt as dt_util
 
+from .auth import AuthManager, Tokens
+from .errors import (
+    Mobiel50PlusApiError,
+    Mobiel50PlusAuthError,
+    Mobiel50PlusCaptchaError,
+    Mobiel50PlusRefreshRejected,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
 API_BASE = "https://mijn.50plusmobiel.nl"
 VERIFY_LOGIN_URL = f"{API_BASE}/verifyLogin"
 GRAPHQL_URL = f"{API_BASE}/api/graphql"
+TOKEN_URL = f"{API_BASE}/oauth/token"
 
-# Public OAuth client id the SPA itself uses for the password grant (read out
+# Public OAuth client id the SPA itself uses for the refresh grant (read out
 # of its JS bundle) — not a secret, just an API-consumer identifier.
 OAUTH_CLIENT_ID = "e80df68638c3ba8264d0d762da442ee0"
 
@@ -95,31 +113,27 @@ query getCustomerName {
 """
 
 
-class Mobiel50PlusAuthError(Exception):
-    """Raised when login fails."""
-
-
-class Mobiel50PlusApiError(Exception):
-    """Raised when the API returns an unexpected or unusable response."""
-
-
 class Mobiel50PlusApiClient:
     """Talks to the 50+ Mobiel customer portal API."""
 
-    def __init__(self, session: aiohttp.ClientSession, username: str, password: str) -> None:
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        username: str,
+        password: str,
+        auth: AuthManager,
+    ) -> None:
         self._session = session
         self._username = username
         self._password = password
-        self._access_token: str | None = None
+        self._auth = auth
 
     async def async_login(self) -> None:
-        """Authenticate and store a bearer token for subsequent requests.
+        """Log in with the password, within the shared login budget."""
+        await self._auth.async_login(self._username, self._async_password_login)
 
-        Mirrors the SPA's own flow: two `/verifyLogin` calls (email-only,
-        then email+password). The second one's `"step": "login"` response
-        carries the `access_token` itself (the old `/oauth/token` password
-        grant now answers 400 `unauthorized_client`).
-        """
+    async def _async_password_login(self) -> Tokens:
+        """The SPA's two `/verifyLogin` calls. Only the auth manager calls this."""
         await self._async_verify_login(password=None, step=None)
         data = await self._async_verify_login(password=self._password, step="password")
         step = data.get("step")
@@ -131,12 +145,11 @@ class Mobiel50PlusApiClient:
                 "an authentication factor (e.g. phone/2FA) this client doesn't support"
             )
 
-        access_token = data.get("access_token")
-        if not access_token:
+        if not data.get("access_token"):
             raise Mobiel50PlusApiError(
                 "Login accepted but the portal returned no access token"
             )
-        self._access_token = access_token
+        return _tokens(data)
 
     async def _async_verify_login(self, *, password: str | None, step: str | None) -> dict:
         """Run one step of the `/verifyLogin` handshake, return the response body."""
@@ -154,22 +167,59 @@ class Mobiel50PlusApiClient:
             resp.raise_for_status()
             data = await resp.json()
 
-        if data.get("message"):
-            raise Mobiel50PlusAuthError(data["message"])
+        # Before `message`: the reCAPTCHA demand carries one too, and it is not
+        # a wrong password. The text match covers a `step` we haven't seen.
+        message = data.get("message")
+        if data.get("step") == "recaptcha" or "recaptcha" in str(message).lower():
+            raise Mobiel50PlusCaptchaError
+        if message:
+            raise Mobiel50PlusAuthError(message)
         return data
+
+    async def _async_refresh(self, refresh_token: str) -> Tokens:
+        """The SPA's refresh grant.
+
+        Raises `Mobiel50PlusRefreshRejected` only when the portal says no; any
+        other failure must leave the stored tokens alone, because dropping them
+        costs a password login.
+        """
+        async with self._session.post(
+            TOKEN_URL,
+            json={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": OAUTH_CLIENT_ID,
+            },
+            timeout=REQUEST_TIMEOUT,
+        ) as resp:
+            if resp.status in (400, 401):
+                raise Mobiel50PlusRefreshRejected
+            resp.raise_for_status()
+            data = await resp.json()
+
+        if isinstance(data, dict) and data.get("error") == "invalid_grant":
+            raise Mobiel50PlusRefreshRejected
+        if not isinstance(data, dict) or not data.get("access_token"):
+            raise Mobiel50PlusApiError("Token refresh returned no access token")
+        return _tokens(data)
 
     async def async_get_status(self) -> dict:
         """Fetch current bundle/usage status for the logged-in account."""
-        if self._access_token is None:
-            await self.async_login()
-
-        payload = await self._async_graphql_status()
+        token = await self._auth.async_access_token(
+            self._username, self._async_password_login
+        )
+        payload = await self._async_graphql_status(token)
         if payload is None:
-            # Token expired/revoked — re-authenticate and retry once.
-            await self.async_login()
-            payload = await self._async_graphql_status()
+            # Token expired/revoked — renew it and retry once.
+            token = await self._auth.async_renew(
+                self._username,
+                token,
+                self._async_refresh,
+                self._async_password_login,
+            )
+            payload = await self._async_graphql_status(token)
             if payload is None:
-                # Login just succeeded, so this isn't a credentials problem —
+                # The token is brand new, so this isn't a credentials problem —
                 # don't route it through HA's reauth flow.
                 raise Mobiel50PlusApiError("Status fetch failed after re-authenticating")
 
@@ -236,6 +286,8 @@ class Mobiel50PlusApiClient:
         a whole `Customer` (last name, email, IBAN, invoice address), and none of
         that should travel any further than this method.
 
+        Never logs in: without a stored token it simply returns None.
+
         Never raises — genuinely, for anything. A display name is a nicety, and
         failing to fetch one must not stop somebody adding the integration; the
         caller falls back to the email's local part. The broad `except` is
@@ -244,9 +296,12 @@ class Mobiel50PlusApiClient:
         (`ValueError`) escape a method whose docstring promised it would not.
         """
         try:
-            if self._access_token is None:
-                await self.async_login()
-            payload = await self._async_graphql(ACCOUNT_NAME_QUERY, "getCustomerName")
+            token = self._auth.access_token(self._username)
+            if token is None:
+                return None
+            payload = await self._async_graphql(
+                token, ACCOUNT_NAME_QUERY, "getCustomerName"
+            )
             if payload is None or payload.get("errors"):
                 return None
             first_name = payload["data"]["me"]["firstName"]
@@ -257,15 +312,17 @@ class Mobiel50PlusApiClient:
             return None
         return first_name.strip() or None
 
-    async def _async_graphql_status(self) -> dict | None:
+    async def _async_graphql_status(self, token: str) -> dict | None:
         """Run the status GraphQL query. Returns None on a 401 (bad/expired token)."""
-        return await self._async_graphql(STATUS_QUERY, "getCustomerForMsisdn")
+        return await self._async_graphql(token, STATUS_QUERY, "getCustomerForMsisdn")
 
-    async def _async_graphql(self, query: str, operation_name: str) -> dict | None:
+    async def _async_graphql(
+        self, token: str, query: str, operation_name: str
+    ) -> dict | None:
         """POST one GraphQL query. Returns None on a 401 (bad/expired token)."""
         async with self._session.post(
             GRAPHQL_URL,
-            headers={"Authorization": f"Bearer {self._access_token}"},
+            headers={"Authorization": f"Bearer {token}"},
             json={
                 "operationName": operation_name,
                 "variables": {},
@@ -277,3 +334,23 @@ class Mobiel50PlusApiClient:
                 return None
             resp.raise_for_status()
             return await resp.json()
+
+
+def _tokens(data: dict) -> Tokens:
+    """Keep the two tokens from a login/refresh answer, and log their lifetime."""
+    _LOGGER.debug("Access token lifetime: %s seconds", _lifetime(data))
+    return {
+        key: data[key] for key in ("access_token", "refresh_token") if data.get(key)
+    }
+
+
+def _lifetime(data: dict) -> object:
+    """`expires_in`, else `exp - iat` from a JWT, else "unknown"."""
+    if data.get("expires_in"):
+        return data["expires_in"]
+    try:
+        body = data["access_token"].split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        return claims["exp"] - claims.get("iat", dt_util.utcnow().timestamp())
+    except Exception:  # noqa: BLE001 — diagnostics only
+        return "unknown"

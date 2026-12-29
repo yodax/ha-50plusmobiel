@@ -29,6 +29,7 @@ from custom_components.mobiel50plus.api import (
     Mobiel50PlusApiError,
     Mobiel50PlusAuthError,
 )
+from custom_components.mobiel50plus.auth import AuthManager
 
 USERNAME = "user@example.com"
 PASSWORD = "hunter2"
@@ -127,9 +128,26 @@ def full_login_responses() -> list[FakeResponse]:
     return verify_login_responses()
 
 
+class MemoryStore:
+    """Stands in for HA's `Store`."""
+
+    def __init__(self) -> None:
+        self.data: dict | None = None
+
+    async def async_load(self) -> dict | None:
+        return self.data
+
+    async def async_save(self, data: dict) -> None:
+        self.data = data
+
+
+def make_auth() -> AuthManager:
+    return AuthManager(MemoryStore())
+
+
 def make_client(responses: list[FakeResponse]) -> tuple[Mobiel50PlusApiClient, FakeSession]:
     session = FakeSession(responses)
-    return Mobiel50PlusApiClient(session, USERNAME, PASSWORD), session
+    return Mobiel50PlusApiClient(session, USERNAME, PASSWORD, make_auth()), session
 
 
 class TestAsyncLogin:
@@ -138,7 +156,7 @@ class TestAsyncLogin:
 
         await client.async_login()
 
-        assert client._access_token == "tok-123"
+        assert client._auth.access_token(USERNAME) == "tok-123"
         assert [call[0] for call in session.calls] == [
             VERIFY_LOGIN_URL,
             VERIFY_LOGIN_URL,
@@ -251,12 +269,12 @@ class TestAsyncGetStatus:
         with pytest.raises(Mobiel50PlusApiError, match="rate limited"):
             await client.async_get_status()
 
-    async def test_expired_token_reauths_and_retries(self) -> None:
+    async def test_expired_token_is_refreshed_and_retries(self) -> None:
         client, session = make_client(
             [
                 *full_login_responses(),
                 FakeResponse(status=401),
-                *full_login_responses(),
+                FakeResponse(json_data={"access_token": "tok-456"}),
                 FakeResponse(json_data=GOOD_STATUS_PAYLOAD),
             ]
         )
@@ -264,8 +282,8 @@ class TestAsyncGetStatus:
         result = await client.async_get_status()
 
         assert result["remaining_mb"] == 9433
-        # verifyLogin x2, graphql(401), verifyLogin x2, graphql
-        assert len(session.calls) == 6
+        # verifyLogin x2, graphql(401), oauth/token, graphql
+        assert len(session.calls) == 5
 
     async def test_still_401_after_reauth_raises_api_error_not_auth_error(self) -> None:
         """Login just succeeded, so this can't be a credentials problem."""
@@ -273,7 +291,7 @@ class TestAsyncGetStatus:
             [
                 *full_login_responses(),
                 FakeResponse(status=401),
-                *full_login_responses(),
+                FakeResponse(json_data={"access_token": "tok-456"}),
                 FakeResponse(status=401),
             ]
         )
@@ -461,6 +479,8 @@ class TestAsyncGetAccountFirstName:
             ]
         )
 
+        await client.async_login()
+
         assert await client.async_get_account_first_name() == "Sam"
         # The query itself asks for nothing but the first name — no lastName,
         # no email, no iban, no invoiceAddress.
@@ -493,24 +513,22 @@ class TestAsyncGetAccountFirstName:
             [*full_login_responses(), FakeResponse(json_data=payload)]
         )
 
+        await client.async_login()
+
         assert await client.async_get_account_first_name() is None
 
     async def test_expired_token_returns_none_without_crashing(self) -> None:
         client, _session = make_client([*full_login_responses(), FakeResponse(status=401)])
 
+        await client.async_login()
+
         assert await client.async_get_account_first_name() is None
 
-    async def test_logs_in_first_when_no_token_yet(self) -> None:
-        client, session = make_client(
-            [*full_login_responses(), FakeResponse(json_data={"data": {"me": {"firstName": "Alex"}}})]
-        )
+    async def test_never_logs_in_by_itself(self) -> None:
+        client, session = make_client([])
 
-        assert await client.async_get_account_first_name() == "Alex"
-        assert [call[0] for call in session.calls] == [
-            VERIFY_LOGIN_URL,
-            VERIFY_LOGIN_URL,
-                    GRAPHQL_URL,
-        ]
+        assert await client.async_get_account_first_name() is None
+        assert session.calls == []
 
 
 class TestRequestsAreShapedCorrectly:
@@ -536,6 +554,7 @@ class TestRequestsAreShapedCorrectly:
             ]
         )
 
+        await client.async_login()
         await client.async_get_account_first_name()
 
         _url, kwargs = session.calls[-1]
@@ -573,18 +592,9 @@ class TestAccountNameLookupReallyNeverRaises:
             [*full_login_responses(), FakeResponse(raises=raises)]
         )
 
-        assert await client.async_get_account_first_name() is None
-
-    async def test_a_failed_login_also_returns_none(self) -> None:
-        client, _session = make_client(
-            [
-                FakeResponse(json_data={"step": "password"}),
-                FakeResponse(json_data={"message": "Ongeldige inloggegevens"}),
-            ]
-        )
+        await client.async_login()
 
         assert await client.async_get_account_first_name() is None
-
 
 class TestStatusStillRaisesOnUnusableResponses:
     """The broad `except` on the *name* lookup must not have been copied onto
