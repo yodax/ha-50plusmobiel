@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import time
 from datetime import date, timedelta
+from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -79,7 +80,7 @@ class FakeResponse:
         self._json_data = {} if json_data is None else json_data
         self._raises = raises
 
-    async def json(self) -> object:
+    async def json(self, **_kwargs: object) -> object:
         if self._raises is not None:
             raise self._raises
         return self._json_data
@@ -87,7 +88,7 @@ class FakeResponse:
     def raise_for_status(self) -> None:
         if self.status >= 400:
             raise aiohttp.ClientResponseError(
-                request_info=None, history=(), status=self.status
+                request_info=MagicMock(), history=(), status=self.status
             )
 
     async def __aenter__(self) -> "FakeResponse":

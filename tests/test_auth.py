@@ -6,6 +6,7 @@ reach 50+ Mobiel, so patching `async_login` would hide it.
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -24,7 +25,20 @@ from pytest_homeassistant_custom_component.common import (
 
 from custom_components.mobiel50plus.const import CONF_PASSWORD, CONF_USERNAME, DOMAIN
 
-from .test_api import GOOD_STATUS_PAYLOAD, FakeResponse
+from custom_components.mobiel50plus.errors import (
+    Mobiel50PlusApiError,
+    Mobiel50PlusCaptchaError,
+    Mobiel50PlusRateLimitedError,
+)
+
+from .test_api import (
+    GOOD_STATUS_PAYLOAD,
+    USERNAME,
+    FakeResponse,
+    full_login_responses,
+    make_auth,
+    make_client,
+)
 
 STORE_KEY = "mobiel50plus.auth"
 CAPTCHA_MESSAGE = "Vink de reCAPTCHA aan om je inloggegevens te verifiëren"
@@ -72,10 +86,16 @@ class FakePortal:
 
     @property
     def logins(self) -> int:
-        """Password logins: the step that carries the password, or a step 1
-        that was challenged."""
+        """Handshakes started (each begins with a password-less step 1)."""
         return sum(
             1 for path, body in self.calls if path == "/verifyLogin" and not body["password"]
+        )
+
+    @property
+    def passwords(self) -> int:
+        """Requests that carried a password."""
+        return sum(
+            1 for path, body in self.calls if path == "/verifyLogin" and body["password"]
         )
 
 
@@ -143,7 +163,7 @@ async def test_three_entries_starting_together_log_in_one_at_a_time(
 
     await _setup(hass, entries[0])
 
-    assert portal.logins == 1
+    assert (portal.logins, portal.passwords) == (1, 1)
     states = sorted(entry.state.value for entry in entries)
     assert states == ["loaded", "setup_retry", "setup_retry"]
 
@@ -151,7 +171,7 @@ async def test_three_entries_starting_together_log_in_one_at_a_time(
         await _advance(hass, freezer, timedelta(seconds=90))
 
     assert [entry.state for entry in entries] == [ConfigEntryState.LOADED] * 3
-    assert portal.logins == 3
+    assert (portal.logins, portal.passwords) == (3, 3)
     assert not _reauth_flows(hass)
 
 
@@ -292,14 +312,14 @@ async def test_cooldown_blocks_all_logins_survives_restart_and_grows(
     _restart(hass)
     await _setup(hass, _add_entry(hass, "alex"))
     await _setup(hass, first)
-    assert portal.logins == 1
+    assert portal.count("/verifyLogin") == 2
 
     # After 6 hours exactly one new attempt, and the next wait is 12 hours.
     await _advance(hass, freezer, timedelta(hours=1, minutes=5))
     assert portal.logins == 2
     for _ in range(11):
         await _advance(hass, freezer, timedelta(hours=1))
-    assert portal.logins == 2
+    assert portal.count("/verifyLogin") == 4
 
     # Once the portal is happy again, setup recovers by itself.
     portal.captcha_at = None
@@ -432,7 +452,7 @@ async def test_reauth_and_reload_make_exactly_one_login(
 
     assert result["reason"] == "reauth_successful"
     assert entry.state is ConfigEntryState.LOADED
-    assert portal.logins == 1
+    assert (portal.logins, portal.passwords) == (1, 1)
 
 
 async def test_removing_an_entry_drops_its_tokens_but_not_the_budget(
@@ -455,3 +475,120 @@ async def test_connection_error_during_login_still_counts(
         await _setup(hass, _add_entry(hass, "sam"))
 
     assert len(_stored(hass_storage)["logins"]) == 1
+
+
+# -- Overlapping operations ---------------------------------------------------
+
+
+async def test_removal_while_a_poll_is_in_flight_sends_no_login() -> None:
+    auth = make_auth()
+    await auth.async_login("sam", _login)
+    stale = auth.access_token("sam")
+    await auth.async_forget("sam")  # removed while the 401 was on its way
+    calls: list[str] = []
+
+    async def login() -> dict:
+        calls.append("login")
+        return await _login()
+
+    with pytest.raises(Mobiel50PlusApiError):
+        await auth.async_renew("sam", stale, _no_refresh, login)
+
+    assert calls == []
+    assert auth.access_token("sam") is None
+
+
+async def test_concurrent_logins_are_serialized() -> None:
+    auth = make_auth()
+    release = asyncio.Event()
+    started: list[str] = []
+
+    async def slow_login() -> dict:
+        started.append("login")
+        await release.wait()
+        return await _login()
+
+    tasks = [
+        asyncio.ensure_future(auth.async_access_token(name, slow_login))
+        for name in ("sam", "alex", "robin")
+    ]
+    await asyncio.sleep(0.01)
+    assert started == ["login"]
+    release.set()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert started == ["login"]
+    assert sum(isinstance(r, Mobiel50PlusRateLimitedError) for r in results) == 2
+
+
+async def test_simultaneous_401s_refresh_once() -> None:
+    auth = make_auth()
+    await auth.async_login("sam", _login)
+    refreshed: list[str] = []
+
+    async def refresh(token: str) -> dict:
+        refreshed.append(token)
+        await asyncio.sleep(0.01)
+        return {"access_token": "new", "refresh_token": "rotated"}
+
+    results = await asyncio.gather(
+        *(auth.async_renew("sam", "access", refresh, _login) for _ in range(2))
+    )
+
+    assert results == ["new", "new"]
+    assert refreshed == ["refresh"]
+
+
+async def test_the_gap_runs_from_when_a_login_finished(
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    auth = make_auth()
+
+    async def slow_login() -> dict:
+        freezer.tick(timedelta(seconds=60))
+        return await _login()
+
+    await auth.async_login("sam", slow_login)
+    freezer.tick(timedelta(seconds=90))
+
+    with pytest.raises(Mobiel50PlusRateLimitedError):
+        await auth.async_login("alex", _login)
+
+
+@pytest.mark.parametrize("status", [403, 429])
+async def test_recaptcha_with_an_http_error_status_still_cools_down(status: int) -> None:
+    client, _session = make_client(
+        [FakeResponse(status=status, json_data={"step": "recaptcha"})]
+    )
+
+    with pytest.raises(Mobiel50PlusCaptchaError):
+        await client.async_login()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"access_token": "new", "refresh_token": {"error": "temporary"}},
+        {"access_token": ["new"]},
+    ],
+)
+async def test_malformed_refresh_answer_keeps_the_old_tokens(answer: dict) -> None:
+    client, _session = make_client(
+        [
+            *full_login_responses(),
+            FakeResponse(status=401),
+            FakeResponse(json_data=answer),
+        ]
+    )
+    with pytest.raises(Mobiel50PlusApiError):
+        await client.async_get_status()
+
+    assert client._auth.access_token(USERNAME) == "tok-123"
+
+
+async def _login() -> dict:
+    return {"access_token": "access", "refresh_token": "refresh"}
+
+
+async def _no_refresh(token: str) -> dict:
+    raise AssertionError("no refresh expected")

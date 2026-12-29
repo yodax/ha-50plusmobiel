@@ -148,7 +148,13 @@ Rules that must survive refactoring:
   Judgement calls, not portal facts.
 - `tests/test_auth.py` counts POSTs against a fake portal through real setup;
   don't replace that with patching `async_login`. HA's setup retry backs off to
-  10 minutes, so tests advance in steps that large.
+  10 minutes on the venv's HA (about 80 s at the 2026.3.0 floor), so tests
+  advance in steps that large and blocked calls must not rewrite the store.
+- `async_renew` never logs in for an account whose tokens have gone (removed
+  mid-poll).
+- Known gaps, accepted: HA's `Store` swallows write errors, so a full disk loses
+  the budget across a restart; a config flow killed between validation and entry
+  creation leaves that account's tokens in the private store.
 
 ## Cutting a release
 

@@ -164,15 +164,22 @@ class Mobiel50PlusApiClient:
             },
             timeout=REQUEST_TIMEOUT,
         ) as resp:
-            resp.raise_for_status()
-            data = await resp.json()
+            # A challenge may come with an error status; look before raising.
+            if resp.status >= 400:
+                try:
+                    data = await resp.json(content_type=None)
+                except ValueError:
+                    data = None
+                if not _is_captcha(data):
+                    resp.raise_for_status()
+            else:
+                data = await resp.json()
 
         # Before `message`: the reCAPTCHA demand carries one too, and it is not
         # a wrong password. The text match covers a `step` we haven't seen.
-        message = data.get("message")
-        if data.get("step") == "recaptcha" or "recaptcha" in str(message).lower():
+        if _is_captcha(data):
             raise Mobiel50PlusCaptchaError
-        if message:
+        if message := data.get("message"):
             raise Mobiel50PlusAuthError(message)
         return data
 
@@ -199,8 +206,10 @@ class Mobiel50PlusApiClient:
 
         if isinstance(data, dict) and data.get("error") == "invalid_grant":
             raise Mobiel50PlusRefreshRejected
-        if not isinstance(data, dict) or not data.get("access_token"):
+        if not isinstance(data, dict) or not _is_token(data.get("access_token")):
             raise Mobiel50PlusApiError("Token refresh returned no access token")
+        if data.get("refresh_token") and not _is_token(data["refresh_token"]):
+            raise Mobiel50PlusApiError("Token refresh returned a malformed token")
         return _tokens(data)
 
     async def async_get_status(self) -> dict:
@@ -334,6 +343,20 @@ class Mobiel50PlusApiClient:
                 return None
             resp.raise_for_status()
             return await resp.json()
+
+
+def _is_token(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _is_captcha(data: object) -> bool:
+    """By `step`; the text match covers a `step` we haven't seen."""
+    if not isinstance(data, dict):
+        return False
+    return (
+        data.get("step") == "recaptcha"
+        or "recaptcha" in str(data.get("message")).lower()
+    )
 
 
 def _tokens(data: dict) -> Tokens:

@@ -32,6 +32,7 @@ from .const import (
     LOGIN_WINDOWS,
 )
 from .errors import (
+    Mobiel50PlusApiError,
     Mobiel50PlusCaptchaError,
     Mobiel50PlusLoginBlockedError,
     Mobiel50PlusRateLimitedError,
@@ -111,9 +112,13 @@ class AuthManager:
         async with self._lock:
             data = await self._async_data()
             tokens = data["tokens"].get(key)
-            if tokens and tokens["access_token"] != stale:
+            if tokens is None:
+                # Discarded since the caller read them, e.g. the entry was
+                # removed mid-poll. Logging in here would bring it back.
+                raise Mobiel50PlusApiError("The login tokens were discarded")
+            if tokens["access_token"] != stale:
                 return tokens["access_token"]
-            if tokens and tokens.get("refresh_token"):
+            if tokens.get("refresh_token"):
                 try:
                     new = await refresh(tokens["refresh_token"])
                 except Mobiel50PlusRefreshRejected:
@@ -137,11 +142,13 @@ class AuthManager:
         data = self._data
         assert data is not None
         now = dt_util.utcnow().timestamp()
+        before = (list(data["logins"]), data["cooldown_until"])
         try:
             self._check_allowed(data, now)
         except Mobiel50PlusLoginBlockedError:
-            # Keep any clock correction `_check_allowed` made.
-            await self._store.async_save(data)
+            # Keep any clock correction, but don't rewrite on every retry.
+            if before != (data["logins"], data["cooldown_until"]):
+                await self._store.async_save(data)
             raise
 
         # Recorded before the request: a login that fails, hangs or is cut off
@@ -161,6 +168,11 @@ class AuthManager:
             data["cooldown_until"] = until
             await self._store.async_save(data)
             raise Mobiel50PlusCaptchaError(_as_datetime(until)) from None
+        finally:
+            # The password goes out up to a request timeout after the start:
+            # space the next login from the end of this one.
+            data["logins"][-1] = dt_util.utcnow().timestamp()
+            await self._store.async_save(data)
 
         data["tokens"][username.lower()] = tokens
         data["captcha_strikes"] = 0
