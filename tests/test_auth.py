@@ -592,3 +592,25 @@ async def _login() -> dict:
 
 async def _no_refresh(token: str) -> dict:
     raise AssertionError("no refresh expected")
+
+
+async def test_a_rejected_refresh_is_logged_without_secrets(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, _session = make_client(
+        [
+            *full_login_responses(),
+            FakeResponse(status=401),
+            FakeResponse(
+                status=400,
+                json_data={"error": "unauthorized_client", "hint": "refresh-1"},
+            ),
+        ]
+    )
+    # The password login that follows is inside the minimum gap.
+    with pytest.raises(Mobiel50PlusRateLimitedError):
+        await client.async_get_status()
+
+    assert "HTTP 400, error: unauthorized_client" in caplog.text
+    for secret in ("refresh-1", "tok-123", USERNAME):
+        assert secret not in caplog.text

@@ -200,12 +200,17 @@ class Mobiel50PlusApiClient:
             timeout=REQUEST_TIMEOUT,
         ) as resp:
             if resp.status in (400, 401):
-                raise Mobiel50PlusRefreshRejected
+                try:
+                    data = await resp.json(content_type=None)
+                except ValueError:
+                    data = None
+                raise _refresh_rejected(resp.status, data)
             resp.raise_for_status()
             data = await resp.json()
+            status = resp.status
 
         if isinstance(data, dict) and data.get("error") == "invalid_grant":
-            raise Mobiel50PlusRefreshRejected
+            raise _refresh_rejected(status, data)
         if not isinstance(data, dict) or not _is_token(data.get("access_token")):
             raise Mobiel50PlusApiError("Token refresh returned no access token")
         if data.get("refresh_token") and not _is_token(data["refresh_token"]):
@@ -343,6 +348,21 @@ class Mobiel50PlusApiClient:
                 return None
             resp.raise_for_status()
             return await resp.json()
+
+
+def _refresh_rejected(status: int, data: object) -> Mobiel50PlusRefreshRejected:
+    """Log the rejection: it costs a password login, so it must be visible.
+
+    Only the status and the OAuth error code — never the body or the account.
+    """
+    error = data.get("error") if isinstance(data, dict) else None
+    _LOGGER.warning(
+        "50+ Mobiel rejected the refresh token (HTTP %s, error: %s); "
+        "a password login is needed",
+        status,
+        error if isinstance(error, str) else "none",
+    )
+    return Mobiel50PlusRefreshRejected()
 
 
 def _is_token(value: object) -> bool:
