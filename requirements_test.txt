@@ -1,3 +1,6 @@
 pytest
 pytest-asyncio
-pytest-homeassistant-custom-component
+# Pinned: unpinned, CI started failing in every fixture on a newer habluetooth
+# (no `recover_adapter`). Raise both together and run the suite.
+pytest-homeassistant-custom-component==0.13.357
+habluetooth==6.26.7
