@@ -76,12 +76,13 @@ against `api.py`'s live implementation:
   between them (checked via Playwright's cookie jar), so `api.py` can fire
   them back-to-back exactly as the SPA does, with no session/CSRF plumbing
   needed.
-- **Refresh** (read from the SPA bundle 2026-12-29, **not live-verified**):
+- **Refresh** (from the SPA bundle; live-verified 2026-12-29 on two accounts):
   `POST /oauth/token`, JSON `{grant_type: "refresh_token", refresh_token,
-  client_id}`; the SPA stores the returned `access_token` *and* `refresh_token`,
-  and refreshes only on a GraphQL 401, one at a time. **Token lifetimes are
-  unknown** — the SPA never reads `expires_in`. Debug logging prints the access
-  token lifetime (`expires_in` or the JWT `exp`) at each login/refresh.
+  client_id}`, returning a new `access_token` and `refresh_token`. The SPA
+  refreshes only on a GraphQL 401, one at a time. **The access token lives 1
+  hour** (`expires_in: 3600`), the same as the poll interval, so nearly every
+  poll is a 401 followed by a refresh. The refresh token is opaque and its
+  lifetime is unknown.
 - **reCAPTCHA** (seen 2026-12-29): `verifyLogin` answers with a Dutch `message`
   ("Vink de reCAPTCHA aan ..."); the SPA shows the widget on `step:
   "recaptcha"`. What triggers it (account, IP, both) is unknown. Never try to
